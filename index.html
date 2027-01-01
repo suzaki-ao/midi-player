@@ -17273,6 +17273,7 @@ async function renderSongOffline(){
 
   const schedStartWall = performance.now();
   let renderTickerHandle = null;
+  await WInst.prepare(scheduleList);
   const rendered = await Tone.Offline(async ({transport})=>{
     const offlineVolume = new Tone.Gain(Number($("volume").value)/100);
     const offlineLimiter = new Tone.Limiter(-1);
@@ -17294,6 +17295,7 @@ async function renderSongOffline(){
       try{ await built.outputNode.ready; }catch(_e){}
     }
 
+    const offlinePrograms=await WInst.offlinePrograms(offlineVolume,scheduleList);
     transport.bpm.value = targetBpm;
 
     // 同じ鍵が短時間で連打された場合、実ピアノのように前の音の余韻を
@@ -17313,7 +17315,8 @@ async function renderSongOffline(){
       if(prevEnd!==undefined && prevEnd>t){
         try{ offlinePiano.triggerRelease(noteName, t); }catch(_e){}
       }
-      offlinePiano.triggerAttackRelease(noteName, d, t, Math.max(.02, Math.min(1, n.v)));
+      const voice=offlinePrograms.get(n.g)||offlinePiano;
+      voice.triggerAttackRelease(noteName, d, t, Math.max(.02, Math.min(1, n.v)));
       lastEndTime.set(n.m, t+d+releaseSec);
       if(i%YIELD_EVERY===0){
         const elapsedSec = (performance.now()-schedStartWall)/1000;
@@ -20230,7 +20233,7 @@ const WInst=(()=>{
   const ROOT="https://gleitz.github.io/midi-js-soundfonts/";
   const PIANOS=[["acoustic_grand_piano","コンサートグランド"],["bright_acoustic_piano","ブライトピアノ"],["electric_grand_piano","エレクトリックグランド"],["honkytonk_piano","ホンキートンク"],["electric_piano_1","エレピ1"],["electric_piano_2","エレピ2"],["harpsichord","チェンバロ"],["clavinet","クラビネット"]];
   const FAM=[{m:[[1,1,1.2],[4,.25,.4]]},{w:.5},{m:[[1,1,.9],[2,.4,.5],[3,.2,.3]],t:"triangle"},{t:"triangle"},{t:"sawtooth",vib:5.5},{t:"sawtooth",vib:4},{t:"sawtooth"},{t:"square"},{t:"sine",vib:5},{w:.25},{t:"triangle",vib:3},{t:"sine",vib:6},{m:[[1,1,.8],[3,.3,.3]],t:"triangle"},{m:[[1,1,.35],[2.7,.4,.12]]},{noise:0}];
-  const cache={},syn={};let sel="grand",out=null,drums=null;
+  const cache={},syn={};let sel="auto",out=null,drums=null;
   const key=(n,bank)=>(bank||"FluidR3_GM")+"/"+n;
   const specKey=()=>sel==="grand"||sel==="auto"||sel.startsWith("syn:")?null:sel;
   function getSyn(id){const d=chain();return syn[id]||(syn[id]=makeSynth(SYN[id][1],d));}
@@ -20277,14 +20280,7 @@ const WInst=(()=>{
   async function prepare(list){
     if(sel.startsWith("syn:")){await loadWF(SYN[sel.slice(4)][1].wf);return;}
     if(!volumeNode||sel==="grand")return;
-    if(sel==="auto"){ // ピアノ指定だけの曲は、パート(1パートなら音域)ごとに楽器を割り当てる
-      const a=list.filter(n=>n.g>=0);
-      if(a.length&&a.every(n=>n.g<8)){
-        const P=[...new Set(a.map(n=>n.k))].map(k=>{const p=a.filter(n=>n.k===k);return[k,p.reduce((s,n)=>s+n.m,0)/p.length];}).sort((x,y)=>x[1]-y[1]);
-        if(P.length<2)a.forEach(n=>n.g=n.m<48?43:n.m<60?42:n.m<72?0:n.m<84?40:73);
-        else{const I=P.length===2?[42,40]:P.length===3?[42,0,40]:[43,42,60,0,71,48,40,73],M=new Map(P.map(([k],i)=>[k,I[Math.round(i*(I.length-1)/(P.length-1))]]));a.forEach(n=>n.g=M.get(n.k));}
-      }
-    }
+    // MIDI program numbers are preserved in automatic mode.
     const need=specKey()?[specKey()]:[...new Set(list.filter(n=>n.g>=0).map(n=>key(GM[n.g])))];
     setStatus("🎼 楽器の音源を読み込み中...("+need.length+"種類)");
     for(const k of need)await load(k);
@@ -20304,12 +20300,29 @@ const WInst=(()=>{
     },
     drum(name,time,vel){getSyn("kit").triggerAttackRelease(name,.2,time,vel);},
     offlineInst(dest){return sel.startsWith("syn:")?makeSynth(SYN[sel.slice(4)][1],dest):null;},
+    async offlinePrograms(dest,list){
+      const instruments=new Map();
+      if(sel==="grand"||sel.startsWith("syn:"))return instruments;
+      for(const g of new Set(list.map(n=>n.g))){
+        if(g<0){instruments.set(g,makeSynth(SYN.kit[1],dest));continue;}
+        const k=specKey()||key(GM[g||0]), entry=cache[k];
+        if(entry){
+          const sm=new Tone.Sampler({urls:entry.urls,release:0.6}).connect(dest);
+          instruments.set(g,sm);
+        }else{
+          const p=GM.indexOf(k.split("/")[1]);
+          if(p>=8)instruments.set(g,makeSynth(FAM[(p>>3)-1],dest));
+        }
+      }
+      await Tone.loaded();
+      return instruments;
+    },
     stop(){for(const x of [...Object.values(cache).map(c=>c.sm),...Object.values(syn)]){try{x.releaseAll();}catch(_e){}}},
     exportUrls(){const c=cache[specKey()];return c?c.urls:null;},
     ui(){
       const box=document.createElement("div");box.className="row";
       const opt=(v,t)=>'<option value="'+v+'">'+t+'</option>';
-      let h=opt("grand","グランドピアノ(初期・今まで通り)")+opt("auto","🎻 合奏(MIDIの指定どおり／ピアノだけの曲は自動割り当て)");
+      let h=opt("grand","グランドピアノ(初期・今まで通り)")+opt("auto","MIDIの音色指定に従う");
       const group=(l,x)=>'<optgroup label="'+l+'">'+x+'</optgroup>';
       const syns=f=>Object.entries(SYN).filter(([k,x])=>f(x[1])).map(([k,x])=>opt("syn:"+k,x[0])).join("");
       h+=group("ゲームボーイ風・電子音(オフラインOK)",syns(d=>!d.m&&!d.wf&&d.kit===undefined));
@@ -20318,6 +20331,7 @@ const WInst=(()=>{
       h+=group("ピアノ・鍵盤",PIANOS.map(p=>opt(key(p[0]),p[1])).join(""));
       for(const bank of ["FluidR3_GM","MusyngKite","FatBoy"])h+=group("全128楽器("+bank+")",GM.map((n,i)=>opt(key(n,bank),(i+1)+". "+JA[i])).join(""));
       box.innerHTML='<label>🎼 音色 <select id="wInst">'+h+'</select></label><small>電子音・打楽器は内蔵。それ以外は初回のみネット接続が必要。音源: Salamander(CC BY)/FluidR3_GM(MIT)/GeneralUser GS(S. Christian Collins)/WebAudioFont(surikov)/MusyngKite・FatBoy(CC BY-SA)、gleitz/midi-js-soundfonts</small><button type="button" id="wTry">試し弾き</button><button type="button" id="wMidi">MIDIキーボードを接続</button>';
+      box.querySelector("select").value=sel;
       document.getElementById("file").closest(".row").after(box);
       box.querySelector("select").addEventListener("change",async e=>{
         sel=e.target.value;
